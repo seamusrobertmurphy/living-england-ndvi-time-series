@@ -12,13 +12,10 @@ library(terra)
 library(raster)
 library(dplyr)
 library(caret)
-library(caretEnsemble)
 library(ForestTools)
 library(lidR)
 library(randomForest)
 library(e1071)
-library(rgdal)
-library(rgeos)
 library(Rcpp)
 library(rmarkdown)
 library(knitr)
@@ -37,7 +34,6 @@ library(cli)
 
 #rgee::ee_install(py_env = "rgee") ## installtion necessary only once
 #devtools::install_github(("gearslaboratory/gdalUtils"))
-library(gdalUtils)
 #library(gdalUtilities)
 #webshot::install_phantomjs(force = TRUE)
 #knit_hooks$set(webgl = hook_webgl)
@@ -58,15 +54,15 @@ reticulate::py_config()
 ```
 ### Initialize Earth Engine
 ```{r}
-# Necessary only once in environment
+# EARTHENGINE_PYTHON in ~/.Renviron names the Python that carries earthengine-api,
+# and EARTHENGINE_PROJECT names the Google Cloud project
 library(rgee)
-ee_install(py_env = "rgee") 
-ee_Initialize() 
+ee_Initialize(project = Sys.getenv("EARTHENGINE_PROJECT"), quiet = TRUE)
 # To activate Google Cloud/Tidyverse API for data storage/sharing
 # ee_Initialize(user = 'seamusrobertmurphy@gmail.com', drive = TRUE, gcs = TRUE) 
 ```
 
-### Run diagnostics on Earth Engine Installation
+### Earth Engine diagnostics
 ```{r}
 ee_check()
 
@@ -74,25 +70,121 @@ ee_check_python()
 ee_check_credentials()
 ee_check_python_packages()
 ```
-### Derive DTM fromGlobal SRTM data
-```{r}
-srtm <- ee$Image("USGS/SRTMGL1_003")
-# Set vizualization parameters
-viz <- list(
-  max = 4000,
-  min = 0,
-  palette = c("#000000","#5AAD5A","#A9AD84","#FFFFFF")
-)
-# Visualize
-Map$addLayer(
-  eeObject = srtm,
-  visParams =  viz,
-  name = 'SRTM',
-  # legend = TRUE
-)
-```
-### Import AOI shapefile
+### Import AOI
 ```{r}
 library(sf)
-aoi_shp = st_read("aoi.shp") %>% sf_as_ee()
+# geometry only, because the empty id attribute reaches Earth Engine as NaN
+aoi <- sf_as_ee(st_geometry(st_read("aoi.shp", quiet = TRUE)))
+```
+
+### SRTM elevation
+```{r srtm}
+# NASA SRTM Digital Elevation 30 m, https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003
+# https://developers.google.com/earth-engine/datasets/catalog/USGS_SRTMGL1_003
+srtm <- ee$Image("USGS/SRTMGL1_003")$clip(aoi)
+
+# download once at 30 m on the British National Grid, then read the saved file
+srtm_tif <- "outputs/srtm-elevation.tif"
+if (!file.exists(srtm_tif)) {
+  dir.create("outputs", showWarnings = FALSE)
+  url <- srtm$getDownloadURL(list(region = aoi, scale = 30, crs = "EPSG:27700", format = "GEO_TIFF"))
+  download.file(url, srtm_tif, mode = "wb", quiet = TRUE)
+}
+dtm <- terra::rast(srtm_tif)
+```
+
+```{r srtm-map, fig.width=7, fig.height=5}
+library(ggplot2)
+library(tidyterra)
+ggplot() +
+  geom_spatraster(data = dtm) +
+  scale_fill_gradientn(colours = c("#000000", "#5AAD5A", "#A9AD84", "#FFFFFF"), na.value = NA, name = "Elevation (m)") +
+  coord_sf(datum = NA) +
+  theme_void()
+```
+
+### Growing season NDVI
+
+Growing season NDVI was the median of clear Sentinel-2 pixels from May to September of each year from 2019 to 2026. A pixel was clear when its Cloud Score+ `cs_cdf` value was 0.6 or more.
+
+```{r ndvi-season}
+# Sentinel-2 MSI Level-2A surface reflectance, harmonized
+# https://developers.google.com/earth-engine/datasets/catalog/COPERNICUS_S2_SR_HARMONIZED
+s2 <- ee$ImageCollection("COPERNICUS/S2_SR_HARMONIZED")
+# Cloud Score+ for Sentinel-2, used to mask cloud and cloud shadow
+# https://developers.google.com/earth-engine/datasets/catalog/GOOGLE_CLOUD_SCORE_PLUS_V1_S2_HARMONIZED
+csp <- ee$ImageCollection("GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED")
+
+years <- 2019:2026
+scenes <- s2$filterBounds(aoi)$linkCollection(csp, list("cs_cdf"))
+
+# NDVI of one scene, with pixels below the clear threshold masked
+clear_ndvi <- ee_utils_pyfunc(function(img) {
+  img$normalizedDifference(c("B8", "B4"))$
+    updateMask(img$select("cs_cdf")$gte(0.6))
+})
+
+# median NDVI of the May to September growing season, one band per year
+season_ndvi <- function(y) {
+  scenes$filterDate(sprintf("%d-05-01", y), sprintf("%d-10-01", y))$
+    map(clear_ndvi)$median()$rename(sprintf("ndvi_%d", y))
+}
+ndvi_stack <- ee$Image(lapply(years, season_ndvi))$clip(aoi)
+
+# download once at 10 m on the British National Grid, then read the saved file
+ndvi_tif <- "outputs/ndvi-growing-season-2019-2026.tif"
+if (!file.exists(ndvi_tif)) {
+  dir.create("outputs", showWarnings = FALSE)
+  url <- ndvi_stack$getDownloadURL(list(
+    region = aoi, scale = 10, crs = "EPSG:27700", format = "GEO_TIFF"))
+  download.file(url, ndvi_tif, mode = "wb", quiet = TRUE)
+}
+ndvi <- terra::rast(ndvi_tif)
+names(ndvi) <- years
+```
+
+```{r ndvi-maps, fig.width=10, fig.height=5}
+ggplot() +
+  geom_spatraster(data = terra::aggregate(ndvi, 2, na.rm = TRUE)) +
+  facet_wrap(~lyr, ncol = 4) +
+  scale_fill_distiller(palette = "YlGn", direction = 1, limits = c(0, 1),
+                       na.value = NA, name = "NDVI") +
+  coord_sf(datum = NA) +
+  theme_void() +
+  theme(strip.text = element_text(size = 11))
+```
+
+### NDVI time series
+
+Mean NDVI over the AOI was computed for every Sentinel-2 scene from January 2019 to November 2026. Scenes with less than 80 per cent clear area were dropped, and scenes from overlapping tiles on one date were averaged.
+
+```{r ndvi-scenes}
+ndvi_csv <- "outputs/ndvi-scene-means-2019-2026.csv"
+if (!file.exists(ndvi_csv)) {
+  dir.create("outputs", showWarnings = FALSE)
+  # AOI mean of clear NDVI, and the share of clear pixels, for every scene
+  scene_mean <- ee_utils_pyfunc(function(img) {
+    clear <- img$select("cs_cdf")$gte(0.6)
+    stats <- img$normalizedDifference(c("B8", "B4"))$updateMask(clear)$rename("ndvi")$
+      addBands(clear$rename("clear"))$
+      reduceRegion(reducer = ee$Reducer$mean(), geometry = aoi, scale = 20, maxPixels = 1e9)
+    ee$Feature(NULL, stats)$set("date", img$date()$format("YYYY-MM-dd"))
+  })
+  fc <- ee$FeatureCollection(scenes$filterDate("2019-01-01", "2026-12-01")$map(scene_mean))
+  value <- function(x) if (is.null(x)) NA else x
+  rows <- lapply(fc$getInfo()$features, function(f) data.frame(
+    date = f$properties$date, ndvi = value(f$properties$ndvi), clear = value(f$properties$clear)))
+  write.csv(do.call(rbind, rows), ndvi_csv, row.names = FALSE)
+}
+series <- read.csv(ndvi_csv)
+series$date <- as.Date(series$date)
+series <- aggregate(ndvi ~ date, data = subset(series, clear >= 0.8), FUN = mean)
+```
+
+```{r ndvi-series, fig.width=9, fig.height=3.5}
+ggplot(series, aes(date, ndvi)) +
+  geom_point(colour = "#5AAD5A", size = 1.2, alpha = 0.7) +
+  geom_smooth(method = "loess", span = 0.05, se = FALSE, colour = "#1B5E20", linewidth = 0.6) +
+  labs(x = NULL, y = "Mean NDVI") +
+  theme_minimal()
 ```
